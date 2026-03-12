@@ -5,6 +5,10 @@ bitmamba
 __pycache__
 build
 venv
+.venv
+bitmamba_arm_fpga
+bitmamba_arm_fpga_a9
+scripts\bench_fpga_vs_cpu.sh
 *.o
 src/metal/bm_shaders_source.h
 vocab.json

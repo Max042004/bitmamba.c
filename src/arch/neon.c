@@ -6,6 +6,63 @@
 #include "dispatch.h"
 #include "threadpool.h"
 
+#if !defined(__aarch64__)
+/* ARMv7 NEON compatibility for ARMv8-only intrinsics used below. */
+static inline int32x4_t vpaddq_s32(int32x4_t a, int32x4_t b)
+{
+    return vcombine_s32(vpadd_s32(vget_low_s32(a), vget_high_s32(a)),
+                        vpadd_s32(vget_low_s32(b), vget_high_s32(b)));
+}
+
+static inline int32_t vaddvq_s32(int32x4_t v)
+{
+    int32x2_t s = vadd_s32(vget_low_s32(v), vget_high_s32(v));
+    s = vpadd_s32(s, s);
+    return vget_lane_s32(s, 0);
+}
+
+static inline float vaddvq_f32(float32x4_t v)
+{
+    float32x2_t s = vadd_f32(vget_low_f32(v), vget_high_f32(v));
+    s = vpadd_f32(s, s);
+    return vget_lane_f32(s, 0);
+}
+
+static inline float vmaxvq_f32(float32x4_t v)
+{
+    float32x2_t m = vpmax_f32(vget_low_f32(v), vget_high_f32(v));
+    m = vpmax_f32(m, m);
+    return vget_lane_f32(m, 0);
+}
+
+static inline int32x4_t vcvtaq_s32_f32(float32x4_t x)
+{
+    float32x4_t half = vbslq_f32(vcgeq_f32(x, vdupq_n_f32(0.0f)),
+                                 vdupq_n_f32(0.5f), vdupq_n_f32(-0.5f));
+    return vcvtq_s32_f32(vaddq_f32(x, half));
+}
+
+static inline float32x4_t vrndmq_f32(float32x4_t x)
+{
+    int32x4_t it = vcvtq_s32_f32(x);
+    float32x4_t ft = vcvtq_f32_s32(it);
+    uint32x4_t needs_sub = vcgtq_f32(ft, x);
+    float32x4_t sub1 = vreinterpretq_f32_u32(
+        vandq_u32(needs_sub, vreinterpretq_u32_f32(vdupq_n_f32(1.0f))));
+    return vsubq_f32(ft, sub1);
+}
+
+static inline float32x4_t vfmaq_f32(float32x4_t a, float32x4_t b, float32x4_t c)
+{
+    return vmlaq_f32(a, b, c);
+}
+
+static inline float32x4_t vfmsq_f32(float32x4_t a, float32x4_t b, float32x4_t c)
+{
+    return vsubq_f32(a, vmulq_f32(b, c));
+}
+#endif
+
 #if defined(__APPLE__) && !defined(BM_NO_ACCELERATE)
 #include <Accelerate/Accelerate.h>
 #define USE_ACCELERATE 1

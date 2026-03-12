@@ -1236,6 +1236,14 @@ int model_forward_step(bitmamba_model_t *m,
      */
     if (m->profile_enabled)
         t0 = get_time_ms();
+#ifdef USE_FPGA
+    if (m->fpga_enabled && m->lm_head.ddr3_base != 0) {
+        fpga_bitlinear_layer(m->final_feat, d_model, m->lm_head.rows,
+                             m->lm_head_norm.data, m->lm_head.ddr3_base,
+                             m->lm_head.scale, m->lm_head.fpga_stride,
+                             m->logits);
+    } else
+#endif
     if (g_kernels.bitlinear_prepare && m->lm_head_packed_numa[1]) {
         float scale_x = g_kernels.bitlinear_prepare(
             m->final_feat, d_model, &m->lm_head_norm, m->bl_x_norm,

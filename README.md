@@ -108,6 +108,15 @@ curl -L -o bitmamba_255m.bin \
 ```
 
 ### Running Inference
+### CPU vs FPGA Baseline (DE10-Nano)
+
+Use the benchmark helper to capture CPU-only vs FPGA-offload throughput with identical settings:
+
+```shell
+bash scripts/bench_fpga_vs_cpu.sh ./bitmamba bitmamba_1b.bin "Hello from DE10" bitmamba_1b.fpga.bin
+```
+
+The script stores full logs in `bench_logs/` and prints token/sec summary lines for both runs.
 
 ```shell
 ./bitmamba [--profile] [--gpu] [--threads N] <model.bin> <input> <mode> \
@@ -260,3 +269,5 @@ resource-constrained targets.
 ## License
 
 `bitmamba.c` is freely redistributable under the MIT License.
+
+

@@ -277,6 +277,26 @@ void block_step(bitmamba_block_t *b,
                 float *bl_x_norm,
                 int8_t *bl_x_quant)
 {
+#ifdef USE_FPGA
+    if (b->in_proj.ddr3_base != 0) {
+        fpga_bitlinear_layer(u, b->d_model, b->in_proj.rows,
+                             b->in_proj_norm.data, b->in_proj.ddr3_base,
+                             b->in_proj.scale, b->in_proj.fpga_stride, proj_out);
+        ssm_scan_token(b, proj_out, y);
+        if (b->out_proj.ddr3_base != 0) {
+            fpga_bitlinear_layer(y, b->d_inner, b->out_proj.rows,
+                                 b->out_proj_norm.data, b->out_proj.ddr3_base,
+                                 b->out_proj.scale, b->out_proj.fpga_stride,
+                                 out_buffer);
+        } else {
+            /* out_proj K > FPGA_MAX_DIM_K — falls back to CPU */
+            g_kernels.bitlinear_forward(y, b->d_inner, &b->out_proj,
+                                        &b->out_proj_norm, out_buffer,
+                                        bl_x_norm, bl_x_quant);
+        }
+        return;
+    }
+#endif
     if (g_kernels.bitlinear_prepare && bm_get_threads() > 1) {
         /* Fused path: 1 fork-join + 3 in-dispatch barriers per layer */
         int d_model = b->d_model;

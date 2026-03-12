@@ -24,8 +24,38 @@ CONFIG_1B = {"vocab_size": 50257, "d_model": 2048, "n_layers": 32, "n_heads": 32
 CONFIG_255M = {"vocab_size": 50257, "d_model": 1024, "n_heads": 16, "n_layers": 24}
 
 
+def _decode_msgpack_array_blob(value):
+    """Decode Flax/JAX msgpack array blob: [[shape...], dtype, raw_bytes]."""
+    if isinstance(value, msgpack.ExtType):
+        value = value.data
+
+    if not isinstance(value, (bytes, bytearray, memoryview)):
+        return value
+    try:
+        decoded = msgpack.unpackb(
+            bytes(value), raw=False, strict_map_key=False
+        )
+    except Exception:
+        return value
+
+    if (
+        isinstance(decoded, (list, tuple))
+        and len(decoded) == 3
+        and isinstance(decoded[0], (list, tuple))
+        and isinstance(decoded[1], str)
+        and isinstance(decoded[2], (bytes, bytearray, memoryview))
+    ):
+        shape = tuple(int(x) for x in decoded[0])
+        dtype = np.dtype(decoded[1])
+        arr = np.frombuffer(bytes(decoded[2]), dtype=dtype)
+        return arr.reshape(shape)
+
+    return decoded
+
+
 def jax_to_numpy(param_name, jax_array):
     """Convert JAX array to numpy with layout transposition."""
+    jax_array = _decode_msgpack_array_blob(jax_array)
     arr = np.array(jax_array, dtype=np.float32)
     if "kernel" in param_name and arr.ndim == 2:
         return arr.T
@@ -94,6 +124,78 @@ def load_checkpoint(path):
 
     print(f"Loaded {len(weights)} tensors.")
     return weights
+
+
+FPGA_NUM_PES = 128
+FPGA_MAX_DIM_K = 4096  # must match FPGA_MAX_DIM_K in bitnet_fpga.h
+FPGA_BYTES_PER_BEAT = 32
+FPGA_ENCODING_MODE = 0  # 0 = 2-bit ternary
+
+
+def pack_fpga_weights_128pe(data):
+    """Pack ternary weights for DE10-Nano FPGA contract (128-PE, 2-bit ternary).
+
+    Encoding per weight: 0??x0, +1??x1, -1??x2 (2 bits each).
+    Tile = 128 weights = 32 bytes (FPGA_BYTES_PER_BEAT), packed 4 weights per byte.
+    Row stride = ceil(cols / 128) * 32 bytes.
+    """
+    rows, cols = data.shape
+    padded_cols = ((cols + 127) // 128) * 128
+    tiles = padded_cols // 128
+    result = []
+    for row in data:
+        row_pad = np.pad(row, (0, padded_cols - cols), constant_values=0)
+        for t in range(tiles):
+            chunk = row_pad[t * 128:(t + 1) * 128]
+            enc = np.where(chunk == 1, 1, np.where(chunk == -1, 2, 0)).astype(np.uint8)
+            tile_bytes = np.zeros(32, dtype=np.uint8)
+            for i in range(128):
+                tile_bytes[i // 4] |= enc[i] << ((i % 4) * 2)
+            result.append(tile_bytes)
+    return np.concatenate(result)
+
+
+def export_fpga_weights(weights, config, output_path):
+    """Write FPGA-format weight binary for all BitLinear tensors.
+
+    Tensor order: per-layer (in_proj, out_proj), then lm_head.
+    Tensors with cols > FPGA_MAX_DIM_K are skipped (CPU fallback).
+    """
+    print(f"Exporting FPGA weights (NUM_PES={FPGA_NUM_PES}, ENCODING_MODE={FPGA_ENCODING_MODE}) to {output_path}...")
+    total_bytes = 0
+
+    with open(output_path, "wb") as f:
+        for i in range(config["n_layers"]):
+            b = f"layers.{i}."
+            for key in [b + "in_proj.weight", b + "out_proj.weight"]:
+                if key not in weights:
+                    print(f"  Skipping {key} (not found)")
+                    continue
+                data = weights[key]
+                if data.shape[1] > FPGA_MAX_DIM_K:
+                    print(f"  Skipping {key}: cols={data.shape[1]} > FPGA_MAX_DIM_K")
+                    continue
+                mean_abs = np.mean(np.abs(data))
+                scale = 1.0 / mean_abs if mean_abs != 0 else 1.0
+                quant = np.clip(np.round(data * scale), -1, 1).astype(np.int8)
+                packed = pack_fpga_weights_128pe(quant)
+                f.write(packed.tobytes())
+                total_bytes += packed.nbytes
+                print(f"  {key}: {data.shape} ??{packed.nbytes} bytes")
+
+        key = "lm_head.weight"
+        if key in weights:
+            data = weights[key]
+            if data.shape[1] <= FPGA_MAX_DIM_K:
+                mean_abs = np.mean(np.abs(data))
+                scale = 1.0 / mean_abs if mean_abs != 0 else 1.0
+                quant = np.clip(np.round(data * scale), -1, 1).astype(np.int8)
+                packed = pack_fpga_weights_128pe(quant)
+                f.write(packed.tobytes())
+                total_bytes += packed.nbytes
+                print(f"  {key}: {data.shape} ??{packed.nbytes} bytes")
+
+    print(f"FPGA export completed: {total_bytes / 1024 / 1024:.2f} MB")
 
 
 def pack_ternary_weights(data, name):
@@ -216,6 +318,17 @@ if __name__ == "__main__":
     parser.add_argument(
         "--output_name", type=str, required=True, help="Output binary filename"
     )
+    parser.add_argument(
+        "--fpga",
+        action="store_true",
+        help="Also export FPGA weight binary (128-PE 2-bit format)",
+    )
+    parser.add_argument(
+        "--fpga-output",
+        type=str,
+        default=None,
+        help="Output path for FPGA weights (default: <output_name>.fpga.bin)",
+    )
     args = parser.parse_args()
 
     if not os.path.exists(args.ckpt_path):
@@ -226,3 +339,15 @@ if __name__ == "__main__":
     weights = load_checkpoint(args.ckpt_path)
     export_packed(weights, config, args.output_name)
     print(f"\nDone. Use: ./bitmamba {args.output_name}")
+
+    if args.fpga:
+        fpga_out = args.fpga_output
+        if fpga_out is None:
+            base = args.output_name
+            if base.endswith(".bin"):
+                base = base[:-4]
+            fpga_out = base + ".fpga.bin"
+        export_fpga_weights(weights, config, fpga_out)
+        print(f"FPGA weights: {fpga_out}")
+
+

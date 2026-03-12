@@ -39,6 +39,25 @@ static float parse_float(const char *s, float fallback)
     return v;
 }
 
+static uint32_t parse_u32_env(const char *name, uint32_t fallback)
+{
+    const char *s = getenv(name);
+    char *end = NULL;
+    unsigned long long v;
+
+    if (!s || !*s)
+        return fallback;
+
+    errno = 0;
+    v = strtoull(s, &end, 0);
+    if (errno == ERANGE || end == s || (end && *end != '\0') ||
+        v > 0xFFFFFFFFULL) {
+        fprintf(stderr, "[WARN] Ignoring invalid %s='%s'\n", name, s);
+        return fallback;
+    }
+    return (uint32_t) v;
+}
+
 static void history_push(int *history, int *len, int token)
 {
     if (*len < HISTORY_MAX) {
@@ -65,6 +84,9 @@ int main(int argc, char **argv)
     int newline_limit = 0; /* 0 = use default */
     int stop_tokens[CHAT_MAX_STOP_TOKENS];
     int n_stop_tokens = 0;
+#ifdef USE_FPGA
+    const char *fpga_path = NULL;
+#endif
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--profile")) {
             profile_enabled = true;
@@ -161,6 +183,14 @@ int main(int argc, char **argv)
                 argv[j] = argv[j + 2];
             argc -= 2;
             i--;
+#ifdef USE_FPGA
+        } else if (strcmp(argv[i], "--fpga") == 0 && i + 1 < argc) {
+            fpga_path = argv[i + 1];
+            for (int j = i; j < argc - 2; j++)
+                argv[j] = argv[j + 2];
+            argc -= 2;
+            i--;
+#endif
         }
     }
 
@@ -241,6 +271,9 @@ int main(int argc, char **argv)
         fprintf(stderr,
                 "Usage: %s [--profile] [--gpu] [--threads N] [--seed N] "
                 "[--poll 0-100] "
+#ifdef USE_FPGA
+                "[--fpga <weights.fpga.bin>] "
+#endif
                 "<model.bin> <input> <mode> "
                 "[temp] [penalty] [min_p] [top_p] [top_k] [max_tokens] "
                 "[output_mode]\n",
@@ -259,6 +292,19 @@ int main(int argc, char **argv)
         fprintf(stderr,
                 "  --poll 0-100 - Poll intensity (0=condvar, 100=spin, "
                 "default: 100)\n");
+        fprintf(stderr, "  --chat      - Interactive chat mode\n");
+        fprintf(stderr,
+                "  --state F   - SSM state file for chat persistence\n");
+        fprintf(stderr,
+                "  --template  - Chat prompt template (%%s = input, "
+                "default: \"Question: %%s\\nDetailed answer:\")\n");
+        fprintf(stderr,
+                "  --no-template - Disable prompt template (raw input)\n");
+#ifdef USE_FPGA
+        fprintf(stderr,
+                "  --fpga <weights.fpga.bin> - FPGA weight binary for "
+                "BitLinear offload (DE10-Nano)\n");
+#endif
         fprintf(stderr, "  --chat      - Interactive chat mode\n");
         fprintf(stderr,
                 "  --state F   - SSM state file for chat persistence\n");
@@ -356,6 +402,19 @@ int main(int argc, char **argv)
     if (!model_load(&model, argv[1]))
         return 1;
     model.profile_enabled = profile_enabled;
+
+#ifdef USE_FPGA
+    if (fpga_path) {
+        uint32_t fpga_ddr_base = parse_u32_env("BM_FPGA_DDR_BASE", 0x30000000u);
+        uint32_t fpga_ddr_span = parse_u32_env("BM_FPGA_DDR_SPAN", 0x10000000u);
+        if (!is_clean)
+            fprintf(stderr,
+                    "[INFO] Initializing FPGA... DDR base=0x%08X span=0x%08X\n",
+                    fpga_ddr_base, fpga_ddr_span);
+        if (model_fpga_init(&model, fpga_path, fpga_ddr_base, fpga_ddr_span) < 0)
+            fprintf(stderr, "[WARN] FPGA init failed; using ARM path\n");
+    }
+#endif
 
     double ram_after = get_memory_usage_mb();
     if (!is_clean)
@@ -536,6 +595,10 @@ int main(int argc, char **argv)
     free(generated_tokens);
     if (use_tokenizer)
         tokenizer_free(&tokenizer);
+#ifdef USE_FPGA
+    if (fpga_path && model.fpga_enabled)
+        model_fpga_cleanup();
+#endif
     model_free(&model);
     bm_thread_pool_free();
 

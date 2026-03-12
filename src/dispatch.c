@@ -37,8 +37,8 @@ void dispatch_init(void)
         g_kernels.ssm_inner = avx2_ssm_inner;
         g_kernels.name = "avx2";
     }
-#elif defined(__aarch64__)
-    /* ARMv8-A baseline guarantees NEON; unconditional select */
+#elif defined(__aarch64__) || defined(__arm__)
+    /* ARMv8-A and ARMv7-A DE10 builds use NEON kernels */
     g_kernels.rms_norm = neon_rms_norm;
     g_kernels.bitlinear_forward = neon_bitlinear_forward;
     g_kernels.bitlinear_forward_batch = neon_bitlinear_forward_batch;

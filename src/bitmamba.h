@@ -71,6 +71,10 @@ typedef struct tensor {
     size_t n_elements; /* flat element count (handles ndim>2 tensors) */
     bool is_bitnet;
     float scale;
+#ifdef USE_FPGA
+    uint32_t ddr3_base;   /* DDR3 physical address; 0 = not FPGA-loaded */
+    int      fpga_stride; /* bytes per weight row */
+#endif
 } tensor_t;
 
 /* BitMamba Block */
@@ -164,6 +168,9 @@ typedef struct {
 
     /* Runtime flags (formerly globals) */
     bool use_gpu;
+#ifdef USE_FPGA
+    bool fpga_enabled;
+#endif
     bool profile_enabled;
     token_profile_t profile;
 } bitmamba_model_t;
@@ -292,3 +299,13 @@ int model_forward_step(bitmamba_model_t *m,
                        float top_p,
                        int top_k);
 void model_free(bitmamba_model_t *m);
+
+/* fpga.c (compiled only when USE_FPGA is defined) */
+#ifdef USE_FPGA
+int  model_fpga_init(bitmamba_model_t *m, const char *fpga_bin_path,
+                     uint32_t ddr3_base, uint32_t ddr3_span);
+void model_fpga_cleanup(void);
+void fpga_bitlinear_layer(const float *x, int K, int M,
+                          const float *norm_weight, uint32_t weight_base,
+                          float weight_scale, int stride, float *out);
+#endif

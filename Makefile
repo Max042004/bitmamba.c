@@ -57,6 +57,12 @@ ifdef BM_CACHE_LINE
   CFLAGS_BASE += -DBM_CACHE_LINE=$(BM_CACHE_LINE)
 endif
 
+# FPGA BitLinear offload (DE10-Nano)
+ifdef USE_FPGA
+  CFLAGS_BASE += -DUSE_FPGA -I../software/bitmamba_fpga
+  COMMON_SRCS += src/fpga.c
+endif
+
 # Accelerate framework for vectorized transcendentals (macOS only).
 # Uses vvexpf/vvlog1pf in SSM scan instead of inline polynomial.
 # Disable with: make BM_NO_ACCELERATE=1
@@ -97,8 +103,9 @@ src/arch/avx2.o: src/arch/avx2.c src/bitmamba.h src/dispatch.h src/threadpool.h
 	$(CC) $(CFLAGS) -mavx2 -mfma -c -o $@ $<
 
 # NEON kernel: compiled with -mcpu=native
+NEON_CPU ?= native
 src/arch/neon.o: src/arch/neon.c src/bitmamba.h src/dispatch.h src/threadpool.h
-	$(CC) $(CFLAGS) -mcpu=native -c -o $@ $<
+	$(CC) $(CFLAGS) -mcpu=$(NEON_CPU) -c -o $@ $<
 
 # Metal shader source header (auto-generated)
 src/metal/bm_shaders_source.h: src/metal/bm_shaders.metal
@@ -295,8 +302,24 @@ vocab.json:
 tokenizer.bin: vocab.json scripts/export-tokenizer.py
 	python3 scripts/export-tokenizer.py --vocab $< --output $@
 
+# ARM cross-compile for DE10-Nano (Cortex-A9, hard-float ABI)
+ARM_CC    = arm-linux-gnueabihf-gcc
+ARM_FLAGS = -march=armv7-a -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard
+ARM_ISA_FAMILY ?= arm
+
+.PHONY: arm arm-fpga
+
+arm:
+	$(MAKE) CC="$(ARM_CC)" CFLAGS_BASE="$(CFLAGS_BASE) $(ARM_FLAGS)" \
+	        ISA_FAMILY=$(ARM_ISA_FAMILY) TARGET=bitmamba_arm
+
+arm-fpga:
+	$(MAKE) CC="$(ARM_CC)" CFLAGS_BASE="$(CFLAGS_BASE) $(ARM_FLAGS) -DUSE_FPGA -I../software/bitmamba_fpga" \
+	        ISA_FAMILY=$(ARM_ISA_FAMILY) USE_FPGA=1 TARGET=bitmamba_arm_fpga \
+	        NEON_CPU=cortex-a9
+
 clean:
-	rm -f $(TARGET) src/*.o src/arch/*.o src/metal/*.o src/metal/bm_shaders_source.h
+	rm -f $(TARGET) bitmamba_arm bitmamba_arm_fpga src/*.o src/arch/*.o src/metal/*.o src/metal/bm_shaders_source.h
 	rm -f $(LINENOISE_OBJ)
 
 distclean: clean
