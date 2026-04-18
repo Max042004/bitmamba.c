@@ -32,6 +32,12 @@ COMMON_SRCS = \
     src/main.c
 COMMON_OBJS = $(COMMON_SRCS:.c=.o)
 
+FPGA_OBJS =
+ifdef BM_FPGA
+  CFLAGS_BASE += -DBM_FPGA
+  FPGA_OBJS += src/bm_fpga.o
+endif
+
 # Architecture-specific objects (compiled with per-file flags)
 ARCH_OBJS =
 ifeq ($(ISA_FAMILY),x86)
@@ -75,7 +81,7 @@ LDFLAGS += $(METAL_LDFLAGS)
 LINENOISE_DIR = externals/linenoise
 LINENOISE_OBJ = $(LINENOISE_DIR)/linenoise.o
 
-ALL_OBJS = $(COMMON_OBJS) $(ARCH_OBJS) $(METAL_OBJS) $(LINENOISE_OBJ)
+ALL_OBJS = $(COMMON_OBJS) $(ARCH_OBJS) $(METAL_OBJS) $(FPGA_OBJS) $(LINENOISE_OBJ)
 
 # Download URLs
 MODEL_URL = https://huggingface.co/Zhayr1/BitMamba-2-1B/resolve/main/bitmamba_cpp/bitmamba_1b.bin
@@ -90,6 +96,9 @@ $(TARGET): $(ALL_OBJS)
 
 # Common sources: base flags only
 src/%.o: src/%.c src/bitmamba.h src/dispatch.h src/threadpool.h src/chat.h
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+src/bm_fpga.o: src/bm_fpga.c src/bm_fpga.h src/bitmamba.h src/dispatch.h src/threadpool.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 # AVX2 kernel: compiled with -mavx2 -mfma

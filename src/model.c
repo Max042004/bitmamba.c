@@ -16,6 +16,9 @@
 #ifdef HAS_METAL
 #include "metal/bm_metal.h"
 #endif
+#ifdef BM_FPGA
+#include "bm_fpga.h"
+#endif
 
 /* --- Safe Unaligned Read Helpers ---
  * Avoid UB from casting unaligned uint8_t* to int* or float*.
@@ -850,13 +853,22 @@ bool model_load(bitmamba_model_t *m, const char *path)
     }
 #endif
 
+#ifdef BM_FPGA
+    if (bm_fpga_model_init(m) < 0)
+        fprintf(stderr, "[WARN] FPGA init failed, using CPU path\n");
+#endif
+
     /* NUMA weight replication: copy packed weight data to each remote node.
      * The mmap'd weights land on node 0 (first-touch by main thread).
      * Remote-node threads reading cross-socket halve effective bandwidth.
      * Replicating weights lets all nodes read from local memory.
      */
 #ifdef __linux__
-    if (bm_get_numa_nodes() > 1) {
+    if (bm_get_numa_nodes() > 1
+#ifdef BM_FPGA
+        && !bm_fpga_active()
+#endif
+    ) {
         int n_nodes = bm_get_numa_nodes();
         size_t total_replicated = 0;
 
@@ -1047,6 +1059,48 @@ void model_prefill(bitmamba_model_t *m, const int32_t *tokens, int n_tokens)
     if (n_tokens <= 0)
         return;
 
+#ifdef BM_FPGA
+    if (bm_fpga_active()) {
+        int d_model = m->config.d_model;
+        double embed_ms = 0;
+
+        for (int t = 0; t < n_tokens; t++) {
+            int tok = tokens[t];
+            double embed_t0 = 0;
+
+            if (tok < 0 || tok >= m->config.vocab_size) {
+                fprintf(stderr, "Error: Invalid token ID %d in prefill\n", tok);
+                tok = 0;
+            }
+            if (m->profile_enabled)
+                embed_t0 = get_time_ms();
+            memcpy(m->current_x, &m->embed.data[tok * d_model],
+                   d_model * sizeof(float));
+            if (m->profile_enabled)
+                embed_ms += get_time_ms() - embed_t0;
+
+            for (int i = 0; i < m->config.n_layers; i++) {
+                double layer_t0 = 0;
+                if (m->profile_enabled)
+                    layer_t0 = get_time_ms();
+                bm_fpga_block_step(i, &m->layers[i], m->current_x, m->next_x,
+                                   m->proj_out, m->y_buffer, m->bl_x_norm,
+                                   m->bl_x_quant);
+                for (int j = 0; j < d_model; j++)
+                    m->current_x[j] += m->next_x[j];
+                if (m->profile_enabled && i < MAX_PROFILE_LAYERS)
+                    m->profile.prefill_layer_ms[i] +=
+                        get_time_ms() - layer_t0;
+            }
+        }
+        if (m->profile_enabled) {
+            m->profile.prefill_embed_ms = embed_ms;
+            m->profile.prefill_n_tokens = n_tokens;
+        }
+        return;
+    }
+#endif
+
 #ifdef HAS_METAL
     if (m->use_gpu && bm_metal_available() && n_tokens >= 2) {
         if (model_prefill_metal(m, tokens, n_tokens))
@@ -1209,8 +1263,17 @@ int model_forward_step(bitmamba_model_t *m,
     for (int i = 0; i < m->config.n_layers; i++) {
         if (m->profile_enabled)
             t0 = get_time_ms();
-        block_step(&m->layers[i], m->current_x, m->next_x, m->proj_out,
-                   m->y_buffer, m->bl_x_norm, m->bl_x_quant);
+#ifdef BM_FPGA
+        if (bm_fpga_active()) {
+            bm_fpga_block_step(i, &m->layers[i], m->current_x, m->next_x,
+                               m->proj_out, m->y_buffer, m->bl_x_norm,
+                               m->bl_x_quant);
+        } else
+#endif
+        {
+            block_step(&m->layers[i], m->current_x, m->next_x, m->proj_out,
+                       m->y_buffer, m->bl_x_norm, m->bl_x_quant);
+        }
         for (int j = 0; j < d_model; j++)
             m->current_x[j] += m->next_x[j];
         if (m->profile_enabled && i < MAX_PROFILE_LAYERS) {
@@ -1236,6 +1299,12 @@ int model_forward_step(bitmamba_model_t *m,
      */
     if (m->profile_enabled)
         t0 = get_time_ms();
+#ifdef BM_FPGA
+    if (bm_fpga_active()) {
+        bm_fpga_lm_head_forward(m, m->final_feat, m->logits, m->bl_x_norm,
+                                m->bl_x_quant);
+    } else
+#endif
     if (g_kernels.bitlinear_prepare && m->lm_head_packed_numa[1]) {
         float scale_x = g_kernels.bitlinear_prepare(
             m->final_feat, d_model, &m->lm_head_norm, m->bl_x_norm,
@@ -1315,6 +1384,10 @@ int model_forward_step(bitmamba_model_t *m,
 
 void model_free(bitmamba_model_t *m)
 {
+#ifdef BM_FPGA
+    if (bm_fpga_active())
+        bm_fpga_cleanup();
+#endif
 #ifdef HAS_METAL
     if (bm_metal_available())
         bm_metal_cleanup();
