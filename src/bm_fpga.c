@@ -8,6 +8,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "bmpk_stripe.h"
+
 enum {
     BM_FPGA_LW_BRIDGE_BASE = 0xFF200000,
     BM_FPGA_LW_BRIDGE_SPAN = 0x00200000,
@@ -50,6 +52,10 @@ typedef struct {
     bm_fpga_dma_buf_t sign;
     int nib_stride;
     int sign_stride;
+    /* When the model was loaded from .bmpk, these point into the mmap'd
+     * file at the pre-striped nib/sign blob. NULL otherwise. */
+    const uint8_t *prepacked_nib;
+    const uint8_t *prepacked_sign;
 } bm_fpga_wt_loc_t;
 
 typedef struct {
@@ -72,24 +78,6 @@ static bm_fpga_dma_buf_t bm_fpga_res_buf;
 static bm_fpga_layer_loc_t *bm_fpga_layer_locs = NULL;
 static bm_fpga_wt_loc_t bm_fpga_lm_head_loc;
 static int bm_fpga_n_layers = 0;
-
-static const uint8_t BM_TMAC3_ENC[3][3][3] = {
-    {
-        {(10u << 1) | 1u, (6u << 1) | 1u, (11u << 1) | 1u},
-        {(5u << 1) | 1u, (3u << 1) | 1u, (8u << 1) | 1u},
-        {(12u << 1) | 1u, (9u << 1) | 1u, (13u << 1) | 1u},
-    },
-    {
-        {(4u << 1) | 1u, (2u << 1) | 1u, (7u << 1) | 1u},
-        {(1u << 1) | 1u, (0u << 1) | 0u, (1u << 1) | 0u},
-        {(7u << 1) | 0u, (2u << 1) | 0u, (4u << 1) | 0u},
-    },
-    {
-        {(13u << 1) | 0u, (9u << 1) | 0u, (12u << 1) | 0u},
-        {(8u << 1) | 0u, (3u << 1) | 0u, (5u << 1) | 0u},
-        {(11u << 1) | 0u, (6u << 1) | 0u, (10u << 1) | 0u},
-    },
-};
 
 static inline void bm_fpga_reg_write(uint32_t offset, uint32_t value)
 {
@@ -134,19 +122,6 @@ static inline uint32_t bm_fpga_env_u32(const char *primary,
     if (!s || !*s)
         return fallback;
     return (uint32_t) strtoul(s, NULL, 0);
-}
-
-static inline int8_t bm_fpga_decode_weight_bits(int bits)
-{
-    int val = bits - 1;
-    return (int8_t) (val > 1 ? 1 : val);
-}
-
-static inline int8_t bm_fpga_tensor_decode(const tensor_t *w, int row, int col)
-{
-    int packed_stride = (w->cols + 3) / 4;
-    uint8_t byte = w->packed_data[(size_t) row * packed_stride + col / 4];
-    return bm_fpga_decode_weight_bits((byte >> ((col & 3) * 2)) & 0x03);
 }
 
 static float bm_fpga_prepare_quant(const float *x,
@@ -259,59 +234,26 @@ static void bm_fpga_tensor_sizes(const tensor_t *w,
 static void bm_fpga_repack_tensor_to_loc(const tensor_t *w,
                                          const bm_fpga_wt_loc_t *loc)
 {
-    int rows = w->rows;
-    int cols = w->cols;
-    int n3_total = (cols + 2) / 3;
-    uint8_t *nib_base = (uint8_t *) loc->nib.cpu;
-    uint8_t *sign_base = (uint8_t *) loc->sign.cpu;
+    bmpk_stripe_packed(w->packed_data, w->rows, w->cols,
+                       (uint8_t *) loc->nib.cpu, loc->nib_stride,
+                       (uint8_t *) loc->sign.cpu, loc->sign_stride);
+}
 
-    memset(nib_base, 0, loc->nib.size);
-    memset(sign_base, 0, loc->sign.size);
+static void bm_fpga_copy_blob_to_loc(const bm_fpga_blob_t *blob,
+                                     const bm_fpga_wt_loc_t *loc)
+{
+    memcpy((void *) loc->nib.cpu, blob->nib_data, blob->nib_size);
+    memcpy((void *) loc->sign.cpu, blob->sign_data, blob->sign_size);
+}
 
-    for (int r = 0; r < rows; r++) {
-        uint8_t *nib_out = nib_base + (size_t) r * (size_t) loc->nib_stride;
-        uint8_t *sign_out = sign_base + (size_t) r * (size_t) loc->sign_stride;
-        int tiles_per_row = loc->nib_stride / BM_FPGA_BEAT_BYTES;
-
-        for (int t = 0; t < tiles_per_row; t++) {
-            uint8_t *beat = nib_out + (size_t) t * BM_FPGA_BEAT_BYTES;
-
-            for (int e = 0; e < BM_FPGA_NUM_ENGINES; e++) {
-                int g = t * BM_FPGA_NUM_ENGINES + e;
-                int nibble = 0;
-                int sign_bit = 0;
-
-                if (g >= n3_total)
-                    break;
-
-                int col_base = g * 3;
-                int8_t t0 = bm_fpga_tensor_decode(w, r, col_base);
-                int8_t t1 = (col_base + 1 < cols)
-                                ? bm_fpga_tensor_decode(w, r, col_base + 1)
-                                : 0;
-                int8_t t2 = (col_base + 2 < cols)
-                                ? bm_fpga_tensor_decode(w, r, col_base + 2)
-                                : 0;
-                uint8_t enc = BM_TMAC3_ENC[t0 + 1][t1 + 1][t2 + 1];
-                nibble = enc >> 1;
-                sign_bit = enc & 1;
-
-                if (e & 1)
-                    beat[e / 2] |= (uint8_t) (nibble << 4);
-                else
-                    beat[e / 2] |= (uint8_t) (nibble & 0x0F);
-
-                if (sign_bit) {
-                    int tile = g / BM_FPGA_NUM_ENGINES;
-                    int eng = g % BM_FPGA_NUM_ENGINES;
-                    int sign_beat = tile / 4;
-                    int chunk = tile % 4;
-                    int byte_off = sign_beat * BM_FPGA_BEAT_BYTES + chunk * 4 +
-                                   eng / 8;
-                    sign_out[byte_off] |= (uint8_t) (1 << (eng & 7));
-                }
-            }
-        }
+static void bm_fpga_load_weight_to_loc(const tensor_t *w,
+                                       const bm_fpga_wt_loc_t *loc,
+                                       const bm_fpga_blob_t *blob)
+{
+    if (blob && blob->nib_data) {
+        bm_fpga_copy_blob_to_loc(blob, loc);
+    } else {
+        bm_fpga_repack_tensor_to_loc(w, loc);
     }
 }
 
@@ -496,7 +438,13 @@ static int bm_fpga_prepare_layout(const bitmamba_model_t *m)
             const tensor_t *wts[] = {&m->layers[l].in_proj, &m->layers[l].out_proj};
             bm_fpga_wt_loc_t *locs[] = {&bm_fpga_layer_locs[l].in_proj,
                                         &bm_fpga_layer_locs[l].out_proj};
+            const bm_fpga_blob_t *blobs[BM_FPGA_LAYER_WEIGHTS] = {NULL, NULL};
             uint32_t cursor = 0;
+
+            if (m->is_bmpk && m->layer_blobs) {
+                blobs[0] = &m->layer_blobs[l].in_proj;
+                blobs[1] = &m->layer_blobs[l].out_proj;
+            }
 
             for (int i = 0; i < BM_FPGA_LAYER_WEIGHTS; i++) {
                 size_t nib_size, sign_size;
@@ -508,11 +456,19 @@ static int bm_fpga_prepare_layout(const bitmamba_model_t *m)
                     bm_fpga_assign_weight_loc(locs[i], &persistent_cursor,
                                               nib_size, sign_size, nib_stride,
                                               sign_stride);
-                    bm_fpga_repack_tensor_to_loc(wts[i], locs[i]);
+                    if (blobs[i]) {
+                        locs[i]->prepacked_nib = blobs[i]->nib_data;
+                        locs[i]->prepacked_sign = blobs[i]->sign_data;
+                    }
+                    bm_fpga_load_weight_to_loc(wts[i], locs[i], blobs[i]);
                 } else {
                     bm_fpga_assign_weight_loc(locs[i], &cursor, nib_size,
                                               sign_size, nib_stride,
                                               sign_stride);
+                    if (blobs[i]) {
+                        locs[i]->prepacked_nib = blobs[i]->nib_data;
+                        locs[i]->prepacked_sign = blobs[i]->sign_data;
+                    }
                 }
             }
         }
@@ -521,13 +477,20 @@ static int bm_fpga_prepare_layout(const bitmamba_model_t *m)
             bm_fpga_lm_head_enabled) {
             size_t nib_size, sign_size;
             int nib_stride, sign_stride;
+            const bm_fpga_blob_t *lm_blob =
+                m->is_bmpk ? &m->lm_head_blob : NULL;
 
             bm_fpga_tensor_sizes(&m->lm_head, &nib_size, &sign_size,
                                  &nib_stride, &sign_stride);
             bm_fpga_assign_weight_loc(&bm_fpga_lm_head_loc, &persistent_cursor,
                                       nib_size, sign_size, nib_stride,
                                       sign_stride);
-            bm_fpga_repack_tensor_to_loc(&m->lm_head, &bm_fpga_lm_head_loc);
+            if (lm_blob) {
+                bm_fpga_lm_head_loc.prepacked_nib = lm_blob->nib_data;
+                bm_fpga_lm_head_loc.prepacked_sign = lm_blob->sign_data;
+            }
+            bm_fpga_load_weight_to_loc(&m->lm_head, &bm_fpga_lm_head_loc,
+                                       lm_blob);
         }
     }
 
@@ -574,7 +537,9 @@ int bm_fpga_model_init(const bitmamba_model_t *m)
     }
 
     fprintf(stderr,
-            "[FPGA] BitMamba accelerator ready (backend=devmem, layout=%s, lm_head=%s)\n",
+            "[FPGA] BitMamba accelerator ready "
+            "(backend=devmem, source=%s, layout=%s, lm_head=%s)\n",
+            m->is_bmpk ? "bmpk" : "bin",
             bm_fpga_layout_name(bm_fpga_layout),
             bm_fpga_lm_head_enabled ? "fpga" : "cpu");
     return 0;
@@ -604,14 +569,36 @@ void bm_fpga_cleanup(void)
 
 static int bm_fpga_load_streaming_layer(int layer, const bitmamba_block_t *b)
 {
+    bm_fpga_wt_loc_t *in_loc = &bm_fpga_layer_locs[layer].in_proj;
+    bm_fpga_wt_loc_t *out_loc = &bm_fpga_layer_locs[layer].out_proj;
+    bm_fpga_blob_t in_blob, out_blob;
+    const bm_fpga_blob_t *in_blob_p = NULL;
+    const bm_fpga_blob_t *out_blob_p = NULL;
+
     if (bm_fpga_layout == BM_FPGA_LAYOUT_PERSISTENT ||
         bm_fpga_cached_layer == layer) {
         return 0;
     }
 
-    bm_fpga_repack_tensor_to_loc(&b->in_proj, &bm_fpga_layer_locs[layer].in_proj);
-    bm_fpga_repack_tensor_to_loc(&b->out_proj,
-                                 &bm_fpga_layer_locs[layer].out_proj);
+    if (in_loc->prepacked_nib) {
+        memset(&in_blob, 0, sizeof(in_blob));
+        in_blob.nib_data = in_loc->prepacked_nib;
+        in_blob.sign_data = in_loc->prepacked_sign;
+        in_blob.nib_size = in_loc->nib.size;
+        in_blob.sign_size = in_loc->sign.size;
+        in_blob_p = &in_blob;
+    }
+    if (out_loc->prepacked_nib) {
+        memset(&out_blob, 0, sizeof(out_blob));
+        out_blob.nib_data = out_loc->prepacked_nib;
+        out_blob.sign_data = out_loc->prepacked_sign;
+        out_blob.nib_size = out_loc->nib.size;
+        out_blob.sign_size = out_loc->sign.size;
+        out_blob_p = &out_blob;
+    }
+
+    bm_fpga_load_weight_to_loc(&b->in_proj, in_loc, in_blob_p);
+    bm_fpga_load_weight_to_loc(&b->out_proj, out_loc, out_blob_p);
     bm_fpga_cached_layer = layer;
     return 0;
 }

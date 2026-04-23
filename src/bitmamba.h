@@ -119,6 +119,32 @@ typedef struct {
     int prefill_n_tokens;
 } token_profile_t;
 
+/*
+ * Pre-packed FPGA weight blob. When a model is loaded from a .bmpk file,
+ * each ternary projection (in_proj, out_proj, lm_head) is already
+ * engine-striped into the byte image the T-MAC accelerator expects in
+ * DDR3; the runtime just memcpy's these into the DMA region. nib_data
+ * and sign_data point into the mmap'd .bmpk file and stay valid for the
+ * lifetime of the model.
+ */
+typedef struct {
+    const uint8_t *nib_data;
+    const uint8_t *sign_data;
+    size_t         nib_size;
+    size_t         sign_size;
+    int            nib_stride;
+    int            sign_stride;
+    int            rows;
+    int            cols;
+    int            k_padded;
+    float          scale;
+} bm_fpga_blob_t;
+
+typedef struct {
+    bm_fpga_blob_t in_proj;
+    bm_fpga_blob_t out_proj;
+} bm_fpga_layer_blobs_t;
+
 /* BitMamba Model */
 typedef struct {
     config_t config;
@@ -166,6 +192,14 @@ typedef struct {
     bool use_gpu;
     bool profile_enabled;
     token_profile_t profile;
+
+    /* .bmpk prepacked model state. is_bmpk=true means the ternary
+     * projections live only as engine-striped FPGA blobs; packed_data
+     * on in_proj/out_proj/lm_head is NULL and the CPU bitlinear kernel
+     * cannot be invoked. Valid only when m->is_bmpk. */
+    bool is_bmpk;
+    bm_fpga_blob_t lm_head_blob;
+    bm_fpga_layer_blobs_t *layer_blobs; /* [n_layers] */
 } bitmamba_model_t;
 
 /* Tokenizer */

@@ -12,6 +12,7 @@
 #endif
 
 #include "bitmamba.h"
+#include "bmpk_format.h"
 #include "threadpool.h"
 #ifdef HAS_METAL
 #include "metal/bm_metal.h"
@@ -477,6 +478,228 @@ static size_t read_tensor_mmap(const uint8_t *ptr,
     return (size_t) (ptr - start);
 }
 
+/* ============================================================
+ * .bmpk loader (FPGA-only pre-packed model)
+ * ============================================================ */
+
+static bool bmpk_check_f32(const bmpk_f32_dir_t *dir,
+                           uint64_t size,
+                           const char *name)
+{
+    if (dir->off == 0 || dir->n_elements == 0) {
+        fprintf(stderr, "Error: bmpk %s has empty directory entry\n", name);
+        return false;
+    }
+    uint64_t need = dir->n_elements * (uint64_t) sizeof(float);
+    if (dir->off >= size || need > size - dir->off) {
+        fprintf(stderr, "Error: bmpk %s out of file bounds\n", name);
+        return false;
+    }
+    return true;
+}
+
+static bool bmpk_check_weight(const bmpk_weight_dir_t *dir,
+                              uint64_t size,
+                              const char *name)
+{
+    if (dir->rows == 0 || dir->cols == 0) {
+        fprintf(stderr, "Error: bmpk %s has zero dims\n", name);
+        return false;
+    }
+    if (dir->nib_off >= size || dir->nib_size > size - dir->nib_off) {
+        fprintf(stderr, "Error: bmpk %s nib blob out of bounds\n", name);
+        return false;
+    }
+    if (dir->sign_off >= size || dir->sign_size > size - dir->sign_off) {
+        fprintf(stderr, "Error: bmpk %s sign blob out of bounds\n", name);
+        return false;
+    }
+    if (!isfinite(dir->scale) || dir->scale <= 0.0f) {
+        fprintf(stderr, "Error: bmpk %s has invalid scale %g\n",
+                name, (double) dir->scale);
+        return false;
+    }
+    return true;
+}
+
+static void bmpk_populate_f32(tensor_t *t,
+                              const bmpk_f32_dir_t *dir,
+                              const uint8_t *base)
+{
+    memset(t, 0, sizeof(*t));
+    t->data = (const float *) (base + dir->off);
+    t->n_elements = (size_t) dir->n_elements;
+    t->scale = 1.0f;
+    if (dir->ndim >= 1)
+        t->rows = (int) dir->shape[0];
+    if (dir->ndim >= 2)
+        t->cols = (int) dir->shape[1];
+}
+
+static void bmpk_populate_weight_tensor(tensor_t *t,
+                                        const bmpk_weight_dir_t *dir)
+{
+    memset(t, 0, sizeof(*t));
+    t->is_bitnet = true;
+    t->rows = (int) dir->rows;
+    t->cols = (int) dir->cols;
+    t->scale = dir->scale;
+    t->packed_data = NULL; /* .bmpk does not carry .bin-format weights */
+    t->n_elements = (size_t) dir->rows * (size_t) dir->cols;
+}
+
+static void bmpk_populate_blob(bm_fpga_blob_t *blob,
+                               const bmpk_weight_dir_t *dir,
+                               const uint8_t *base)
+{
+    memset(blob, 0, sizeof(*blob));
+    blob->nib_data = base + dir->nib_off;
+    blob->sign_data = base + dir->sign_off;
+    blob->nib_size = (size_t) dir->nib_size;
+    blob->sign_size = (size_t) dir->sign_size;
+    blob->nib_stride = dir->nib_stride;
+    blob->sign_stride = dir->sign_stride;
+    blob->rows = (int) dir->rows;
+    blob->cols = (int) dir->cols;
+    blob->k_padded = dir->k_padded;
+    blob->scale = dir->scale;
+}
+
+/*
+ * Load a .bmpk (pre-packed BitMamba for FPGA). The file has already been
+ * mmap'd into m->mmap_addr / m->mmap_size. Populates m->config, tensor
+ * pointers and per-layer FPGA blob descriptors. On success, m->is_bmpk
+ * is set to true and packed_data on all ternary tensors is left NULL —
+ * the CPU bitlinear kernel cannot be invoked and the FPGA must succeed.
+ */
+static bool load_bmpk_model(bitmamba_model_t *m)
+{
+    const uint8_t *base = (const uint8_t *) m->mmap_addr;
+    uint64_t size = (uint64_t) m->mmap_size;
+    bmpk_header_t hdr;
+    static const char expected_magic[8] = {
+        BMPK_MAGIC0, BMPK_MAGIC1, BMPK_MAGIC2, BMPK_MAGIC3,
+        BMPK_MAGIC4, BMPK_MAGIC5, BMPK_MAGIC6, BMPK_MAGIC7,
+    };
+
+    if (size < sizeof(bmpk_header_t)) {
+        fprintf(stderr, "Error: bmpk file too small (%llu bytes)\n",
+                (unsigned long long) size);
+        return false;
+    }
+    memcpy(&hdr, base, sizeof(hdr));
+
+    if (memcmp(hdr.magic, expected_magic, 8) != 0) {
+        fprintf(stderr, "Error: bmpk magic mismatch\n");
+        return false;
+    }
+    if (hdr.version != BMPK_VERSION) {
+        fprintf(stderr, "Error: bmpk version %u, expected %u\n",
+                hdr.version, BMPK_VERSION);
+        return false;
+    }
+    if (hdr.format != BMPK_FMT_TMAC_TL2) {
+        fprintf(stderr, "Error: bmpk format %u unsupported\n", hdr.format);
+        return false;
+    }
+    if (hdr.num_engines != BMPK_NUM_ENGINES ||
+        hdr.beat_bytes != BMPK_BEAT_BYTES) {
+        fprintf(stderr,
+                "Error: bmpk engine/beat mismatch (got %u/%u, need %u/%u)\n",
+                hdr.num_engines, hdr.beat_bytes,
+                BMPK_NUM_ENGINES, BMPK_BEAT_BYTES);
+        return false;
+    }
+    if (hdr.total_file_size != size) {
+        fprintf(stderr,
+                "Error: bmpk total_file_size=%llu, mmap size=%llu\n",
+                (unsigned long long) hdr.total_file_size,
+                (unsigned long long) size);
+        return false;
+    }
+    if (hdr.vocab_size <= 0 || hdr.vocab_size > MAX_VOCAB_SIZE ||
+        hdr.d_model <= 0 || hdr.d_model > MAX_TENSOR_DIM ||
+        hdr.n_layers <= 0 || hdr.n_layers > 256 ||
+        hdr.n_heads <= 0 || hdr.n_heads > MAX_TENSOR_DIM) {
+        fprintf(stderr,
+                "Error: bmpk invalid config "
+                "(vocab=%d, d_model=%d, n_layers=%d, n_heads=%d)\n",
+                hdr.vocab_size, hdr.d_model, hdr.n_layers, hdr.n_heads);
+        return false;
+    }
+
+    m->config.vocab_size = hdr.vocab_size;
+    m->config.d_model = hdr.d_model;
+    m->config.n_layers = hdr.n_layers;
+    m->config.n_heads = hdr.n_heads;
+
+    uint64_t layers_bytes = (uint64_t) hdr.n_layers * sizeof(bmpk_layer_dir_t);
+    if (hdr.layers_off >= size || layers_bytes > size - hdr.layers_off) {
+        fprintf(stderr, "Error: bmpk layer directory out of bounds\n");
+        return false;
+    }
+    const bmpk_layer_dir_t *dirs =
+        (const bmpk_layer_dir_t *) (base + hdr.layers_off);
+
+    if (!bmpk_check_f32(&hdr.embed, size, "embed") ||
+        !bmpk_check_f32(&hdr.norm_f, size, "norm_f") ||
+        !bmpk_check_f32(&hdr.lm_head_norm, size, "lm_head_norm"))
+        return false;
+    if (!bmpk_check_weight(&hdr.lm_head, size, "lm_head"))
+        return false;
+
+    bmpk_populate_f32(&m->embed,        &hdr.embed,        base);
+    bmpk_populate_f32(&m->norm_f,       &hdr.norm_f,       base);
+    bmpk_populate_f32(&m->lm_head_norm, &hdr.lm_head_norm, base);
+    bmpk_populate_weight_tensor(&m->lm_head, &hdr.lm_head);
+    bmpk_populate_blob(&m->lm_head_blob, &hdr.lm_head, base);
+
+    m->layers = xcalloc((size_t) hdr.n_layers, sizeof(bitmamba_block_t));
+    m->layer_blobs = xcalloc((size_t) hdr.n_layers,
+                             sizeof(bm_fpga_layer_blobs_t));
+
+    for (int l = 0; l < hdr.n_layers; l++) {
+        const bmpk_layer_dir_t *ld = &dirs[l];
+        bitmamba_block_t *b = &m->layers[l];
+
+        block_init_cache(b, hdr.d_model, hdr.n_heads);
+
+        if (!bmpk_check_f32(&ld->in_proj_norm,  size, "in_proj_norm") ||
+            !bmpk_check_f32(&ld->conv1d_w,      size, "conv1d_w") ||
+            !bmpk_check_f32(&ld->conv1d_b,      size, "conv1d_b") ||
+            !bmpk_check_f32(&ld->dt_bias,       size, "dt_bias") ||
+            !bmpk_check_f32(&ld->A_log,         size, "A_log") ||
+            !bmpk_check_f32(&ld->D,             size, "D") ||
+            !bmpk_check_f32(&ld->out_proj_norm, size, "out_proj_norm"))
+            return false;
+        if (!bmpk_check_weight(&ld->in_proj,  size, "in_proj") ||
+            !bmpk_check_weight(&ld->out_proj, size, "out_proj"))
+            return false;
+
+        bmpk_populate_f32(&b->in_proj_norm,  &ld->in_proj_norm,  base);
+        bmpk_populate_f32(&b->conv1d_w,      &ld->conv1d_w,      base);
+        bmpk_populate_f32(&b->conv1d_b,      &ld->conv1d_b,      base);
+        bmpk_populate_f32(&b->dt_bias,       &ld->dt_bias,       base);
+        bmpk_populate_f32(&b->A_log,         &ld->A_log,         base);
+        bmpk_populate_f32(&b->D,             &ld->D,             base);
+        bmpk_populate_f32(&b->out_proj_norm, &ld->out_proj_norm, base);
+
+        bmpk_populate_weight_tensor(&b->in_proj,  &ld->in_proj);
+        bmpk_populate_weight_tensor(&b->out_proj, &ld->out_proj);
+
+        bmpk_populate_blob(&m->layer_blobs[l].in_proj,
+                           &ld->in_proj, base);
+        bmpk_populate_blob(&m->layer_blobs[l].out_proj,
+                           &ld->out_proj, base);
+    }
+
+    m->is_bmpk = true;
+    fprintf(stderr,
+            "[INFO] Loaded .bmpk: vocab=%d d_model=%d n_layers=%d n_heads=%d\n",
+            hdr.vocab_size, hdr.d_model, hdr.n_layers, hdr.n_heads);
+    return true;
+}
+
 bool model_load(bitmamba_model_t *m, const char *path)
 {
     /* Preserve caller-set flags across zero-init */
@@ -546,6 +769,20 @@ bool model_load(bitmamba_model_t *m, const char *path)
     const uint8_t *ptr = (const uint8_t *) m->mmap_addr;
     const uint8_t *end = ptr + m->mmap_size;
 
+    /* Probe for a pre-packed .bmpk (FPGA-only) model first — the CPU
+     * bitlinear kernel cannot service .bmpk, but the loader and FPGA
+     * pipeline consume the same bitmamba_model_t. */
+    static const char bmpk_probe[8] = {
+        BMPK_MAGIC0, BMPK_MAGIC1, BMPK_MAGIC2, BMPK_MAGIC3,
+        BMPK_MAGIC4, BMPK_MAGIC5, BMPK_MAGIC6, BMPK_MAGIC7,
+    };
+    if (m->mmap_size >= sizeof(bmpk_probe) &&
+        memcmp(ptr, bmpk_probe, sizeof(bmpk_probe)) == 0) {
+        if (!load_bmpk_model(m))
+            goto parse_error;
+        goto loaded_tensors;
+    }
+
     /* Minimum header: magic + 4 config ints */
     if (m->mmap_size < 5 * sizeof(int)) {
         fprintf(stderr, "Error: Model file too small\n");
@@ -558,7 +795,7 @@ bool model_load(bitmamba_model_t *m, const char *path)
     ptr += sizeof(int);
 
     if (magic != MAGIC_NUMBER) {
-        fprintf(stderr, "Error: Wrong format (need Packed .bin)\n");
+        fprintf(stderr, "Error: Wrong format (need Packed .bin or .bmpk)\n");
         munmap(m->mmap_addr, m->mmap_size);
         m->mmap_addr = NULL;
         return false;
@@ -630,6 +867,8 @@ bool model_load(bitmamba_model_t *m, const char *path)
 
 #undef READ_TENSOR
 
+loaded_tensors:
+    (void) ptr; /* ptr unused on the .bmpk path */
     /* Validate critical tensor shapes */
     int d_model = m->config.d_model;
     int d_inner = d_model * BM_EXPAND_FACTOR;
@@ -854,8 +1093,21 @@ bool model_load(bitmamba_model_t *m, const char *path)
 #endif
 
 #ifdef BM_FPGA
-    if (bm_fpga_model_init(m) < 0)
-        fprintf(stderr, "[WARN] FPGA init failed, using CPU path\n");
+    if (bm_fpga_model_init(m) < 0) {
+        fprintf(stderr, "[WARN] FPGA init failed\n");
+        if (m->is_bmpk) {
+            fprintf(stderr,
+                    "Error: .bmpk is FPGA-only — no CPU fallback available\n");
+            goto parse_error;
+        }
+    }
+#else
+    if (m->is_bmpk) {
+        fprintf(stderr,
+                "Error: .bmpk requires an FPGA build "
+                "(recompile with: make BM_FPGA=1)\n");
+        goto parse_error;
+    }
 #endif
 
     /* NUMA weight replication: copy packed weight data to each remote node.
@@ -1416,6 +1668,9 @@ void model_free(bitmamba_model_t *m)
             block_free(&m->layers[i]);
         free(m->layers);
     }
+
+    free(m->layer_blobs);
+    m->layer_blobs = NULL;
 
     /* Unmap the model file */
     if (m->mmap_addr && m->mmap_addr != MAP_FAILED)

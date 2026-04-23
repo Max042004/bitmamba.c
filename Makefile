@@ -94,6 +94,18 @@ all: $(TARGET)
 $(TARGET): $(ALL_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
+# Offline packer: converts a .bin model (0x42495432 "BIT2") into a .bmpk
+# file whose ternary weights are already engine-striped for the DE10-Nano
+# T-MAC accelerator. Standalone — does not link against the inference
+# engine. Run on the host, copy the .bmpk to the board.
+PACK_BMPK = pack_bmpk
+
+$(PACK_BMPK): src/pack_bmpk.o
+	$(CC) $(CFLAGS) -o $@ $^
+
+src/pack_bmpk.o: src/pack_bmpk.c src/bmpk_format.h src/bmpk_stripe.h
+	$(CC) $(CFLAGS) -c -o $@ $<
+
 # Common sources: base flags only
 src/%.o: src/%.c src/bitmamba.h src/dispatch.h src/threadpool.h src/chat.h
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -305,7 +317,7 @@ tokenizer.bin: vocab.json scripts/export-tokenizer.py
 	python3 scripts/export-tokenizer.py --vocab $< --output $@
 
 clean:
-	rm -f $(TARGET) src/*.o src/arch/*.o src/metal/*.o src/metal/bm_shaders_source.h
+	rm -f $(TARGET) $(PACK_BMPK) src/*.o src/arch/*.o src/metal/*.o src/metal/bm_shaders_source.h
 	rm -f $(LINENOISE_OBJ)
 
 distclean: clean
