@@ -664,9 +664,8 @@ static int bm_fpga_gemv_dequant(float *out,
         return -1;
 
     {
-        float dequant = inv_scale * w->scale;
         for (int r = 0; r < w->rows; r++)
-            out[r] = (float) bm_fpga_raw_buf[r] * dequant;
+            out[r] = (float) bm_fpga_raw_buf[r] * inv_scale;
     }
     return 0;
 }
